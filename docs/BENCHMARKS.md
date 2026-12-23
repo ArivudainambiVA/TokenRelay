@@ -13,3 +13,10 @@
 | Cost accuracy vs. provider invoice | TBD | | |
 
 Rule: fill in only numbers from a real run. Record the command and the hardware for every row.
+
+## Commands
+
+```powershell
+uv run uvicorn tokenrelay.main:app --host 0.0.0.0 --port 8000
+uv run locust -f bench/locustfile.py --host http://localhost:8000 --headless -u 10 -r 2 -t 60s
+```

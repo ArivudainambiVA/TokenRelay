@@ -1,0 +1,9 @@
+models:
+  mock-model:
+    provider: local
+    cost_per_prompt_token: 0
+    cost_per_completion_token: 0
+  llama3.2:3b:
+    provider: local
+    cost_per_prompt_token: 0
+    cost_per_completion_token: 0

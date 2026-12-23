@@ -1,0 +1,21 @@
+providers:
+  mock:
+    name: mock
+    protocol: mock
+    base_url: http://mock.local
+
+  ollama:
+    name: ollama
+    protocol: openai_compatible
+    base_url: ${OLLAMA_BASE_URL:-http://localhost:11434}/v1
+    auth:
+      type: none
+    timeout_seconds: 120
+
+routes:
+  mock-model:
+    providers:
+      - mock
+  llama3.2:3b:
+    providers:
+      - ollama
