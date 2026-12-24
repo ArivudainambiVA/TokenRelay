@@ -2,6 +2,10 @@ class TokenRelayError(Exception):
     """Base class for errors raised by TokenRelay."""
 
 
+class StorageError(TokenRelayError):
+    """The governance database could not be reached or rejected an operation."""
+
+
 class ProviderError(TokenRelayError):
     """A provider call failed. Retry and fallback decisions use `retryable`."""
 

@@ -20,6 +20,7 @@ class ProviderConfig(BaseModel):
 class RouteConfig(BaseModel):
     providers: list[str] = Field(min_length=1)
     ttl_seconds: int | None = Field(default=None, gt=0)
+    semantic_cache: bool = False
 
 
 class ProviderRegistryConfig(BaseModel):

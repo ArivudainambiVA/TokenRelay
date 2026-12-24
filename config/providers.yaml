@@ -12,10 +12,17 @@ providers:
       type: none
     timeout_seconds: 120
 
+# Route options:
+#   ttl_seconds: cache lifetime for this model (default: CACHE_TTL_SECONDS)
+#   semantic_cache: true  also match a reworded final user message (default: false, see ADR 0003)
 routes:
   mock-model:
     providers:
       - mock
   llama3.2:3b:
+    providers:
+      - ollama
+  # Default model of CiteRAG and TrustLoop
+  llama3.1:8b:
     providers:
       - ollama

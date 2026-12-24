@@ -37,3 +37,7 @@ class ProviderRegistry:
         if route is None:
             return default_ttl
         return route.ttl_seconds or default_ttl
+
+    def semantic_cache_enabled(self, model: str) -> bool:
+        route = self._routes.get(model)
+        return route is not None and route.semantic_cache

@@ -1,6 +1,6 @@
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 Role = Literal["system", "user", "assistant", "tool"]
 
@@ -54,6 +54,17 @@ class ChatMessage(BaseModel):
     tool_calls: list[ToolCall] | None = None
 
 
+class ResponseFormat(BaseModel):
+    type: Literal["text", "json_object", "json_schema"]
+    json_schema: dict[str, object] | None = None
+
+    @model_validator(mode="after")
+    def _require_schema(self) -> Self:
+        if (self.type == "json_schema") != (self.json_schema is not None):
+            raise ValueError("json_schema is required for, and only valid with, type json_schema")
+        return self
+
+
 class ChatRequest(BaseModel):
     model: str
     messages: list[ChatMessage] = Field(min_length=1)
@@ -65,6 +76,7 @@ class ChatRequest(BaseModel):
     seed: int | None = None
     tools: list[ToolDefinition] | None = None
     tool_choice: str | dict[str, object] | None = None
+    response_format: ResponseFormat | None = None
     user: str | None = None
 
 
@@ -89,12 +101,27 @@ class ChatResponse(BaseModel):
     estimated_tokens: bool = False
     cost: float | None = Field(default=None, ge=0)
     local: bool = False
+    cached: bool = False
+
+
+class ToolFunctionDelta(BaseModel):
+    name: str | None = None
+    arguments: str | None = None
+
+
+class ToolCallDelta(BaseModel):
+    """A streamed fragment of a tool call. Only the first fragment carries the ID and name."""
+
+    index: int | None = None
+    id: str | None = None
+    type: Literal["function"] | None = None
+    function: ToolFunctionDelta | None = None
 
 
 class ChatStreamDelta(BaseModel):
     role: Role | None = None
     content: str | None = None
-    tool_calls: list[ToolCall] | None = None
+    tool_calls: list[ToolCallDelta] | None = None
 
 
 class ChatStreamChoice(BaseModel):

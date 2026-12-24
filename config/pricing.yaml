@@ -7,3 +7,7 @@ models:
     provider: local
     cost_per_prompt_token: 0
     cost_per_completion_token: 0
+  llama3.1:8b:
+    provider: local
+    cost_per_prompt_token: 0
+    cost_per_completion_token: 0

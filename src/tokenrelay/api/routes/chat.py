@@ -1,48 +1,84 @@
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import cast
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
 from tokenrelay.core.errors import ProviderError
-from tokenrelay.core.ports import RateLimiter
-from tokenrelay.core.schemas import ChatRequest, ChatResponse
-from tokenrelay.governance.budgets import InMemoryBudgetStore
-from tokenrelay.governance.keys import VirtualKeyRegistry
+from tokenrelay.core.governance import UsageStatus
+from tokenrelay.core.ports import KeyStore, RateLimiter
+from tokenrelay.core.schemas import ChatRequest, ChatResponse, ChatStreamChunk
+from tokenrelay.service.accounting import Reservation, UsageAccountant
 from tokenrelay.service.chat import ChatService
 
 router = APIRouter()
 
 
-def _estimate_request_cost(
-    pricing: dict[str, dict[str, object]] | None,
-    model: str,
-    prompt_tokens: int,
-) -> float:
-    if pricing is None:
-        return 0.0
-    model_pricing = pricing.get(model)
-    if model_pricing is None:
-        return 0.0
-    prompt_rate = float(str(model_pricing.get("cost_per_prompt_token", 0)))
-    return prompt_tokens * prompt_rate
+def _error(status_code: int, message: str, error_type: str) -> HTTPException:
+    return HTTPException(
+        status_code=status_code,
+        detail={"error": {"message": message, "type": error_type}},
+    )
 
 
-def _estimate_stream_cost(
-    pricing: dict[str, dict[str, object]] | None,
-    model: str,
-    prompt_tokens: int,
-    completion_tokens: int,
-) -> float:
-    if pricing is None:
-        return 0.0
-    model_pricing = pricing.get(model)
-    if model_pricing is None:
-        return 0.0
-    prompt_rate = float(str(model_pricing.get("cost_per_prompt_token", 0)))
-    completion_rate = float(str(model_pricing.get("cost_per_completion_token", 0)))
-    return prompt_tokens * prompt_rate + completion_tokens * completion_rate
+def _virtual_key(request: Request) -> str:
+    secret = request.headers.get("x-api-key")
+    if secret is not None:
+        return secret
+    authorization = request.headers.get("authorization", "")
+    return authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+
+
+async def _authorize(request: Request, model: str) -> str:
+    """Return the tenant ID for the caller, or raise if the key or the model is refused."""
+    key_store = cast(KeyStore | None, request.app.state.key_registry)
+    if key_store is None:
+        return "anonymous"
+    principal = await key_store.resolve(_virtual_key(request))
+    if principal is None:
+        raise _error(401, "Invalid virtual API key", "authentication_error")
+    if not principal.allows(model):
+        raise _error(403, "Model is not allowed", "authorization_error")
+    return principal.tenant_id
+
+
+def _word_count(chunk: ChatStreamChunk) -> int:
+    return sum(
+        len(choice.delta.content.split()) for choice in chunk.choices if choice.delta.content
+    )
+
+
+async def _events(
+    first_chunk: ChatStreamChunk,
+    stream: AsyncGenerator[ChatStreamChunk, None],
+    accountant: UsageAccountant,
+    reservation: Reservation,
+) -> AsyncIterator[str]:
+    completion_tokens = _word_count(first_chunk)
+    # Stays "cancelled" if the client disconnects, which closes this generator at a yield.
+    status: UsageStatus = "cancelled"
+    final_event = "data: [DONE]\n\n"
+    try:
+        yield f"data: {first_chunk.model_dump_json()}\n\n"
+        async for chunk in stream:
+            completion_tokens += _word_count(chunk)
+            yield f"data: {chunk.model_dump_json()}\n\n"
+        status = "completed"
+    except ProviderError as exc:
+        status = "failed"
+        error = {"error": {"message": str(exc), "type": "provider_error"}}
+        final_event = f"data: {json.dumps(error)}\n\n"
+    except Exception:
+        status = "failed"
+        raise
+    finally:
+        if status == "failed":
+            await accountant.settle_failure(reservation)
+        else:
+            await accountant.settle_stream(reservation, completion_tokens, status)
+        await stream.aclose()
+    yield final_event
 
 
 @router.post("/v1/chat/completions", response_model=None)
@@ -50,170 +86,38 @@ async def chat_completions(
     payload: ChatRequest,
     http_request: Request,
 ) -> ChatResponse | Response:
-    service = cast(ChatService, http_request.app.state.chat_service)
-    key_registry = cast(
-        VirtualKeyRegistry | None,
-        getattr(http_request.app.state, "key_registry", None),
-    )
-    tenant_id = "anonymous"
-    if key_registry is not None:
-        secret = http_request.headers.get("x-api-key")
-        if secret is None:
-            authorization = http_request.headers.get("authorization")
-            if authorization and authorization.lower().startswith("bearer "):
-                secret = authorization[7:].strip()
-        authenticated_tenant = key_registry.authenticate(secret or "")
-        if authenticated_tenant is None:
-            raise HTTPException(
-                status_code=401,
-                detail={
-                    "error": {"message": "Invalid virtual API key", "type": "authentication_error"}
-                },
-            )
-        tenant_id = authenticated_tenant
-        if not key_registry.model_allowed(tenant_id, payload.model):
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": {"message": "Model is not allowed", "type": "authorization_error"}
-                },
-            )
+    state = http_request.app.state
+    service = cast(ChatService, state.chat_service)
+    accountant = cast(UsageAccountant, state.accountant)
+    tenant_id = await _authorize(http_request, payload.model)
 
-    limiter = cast(
-        RateLimiter | None,
-        getattr(http_request.app.state, "rate_limiter", None),
-    )
-    if limiter is not None:
-        allowed = await limiter.allow(
-            tenant_id,
-            http_request.app.state.rate_limit_window_seconds,
-            http_request.app.state.rate_limit_requests,
-        )
-        if not allowed:
-            raise HTTPException(
-                status_code=429,
-                detail={"error": {"message": "Rate limit exceeded", "type": "rate_limit_error"}},
-            )
-
-    budget_store = cast(
-        InMemoryBudgetStore | None,
-        getattr(http_request.app.state, "budget_store", None),
-    )
-    payload = payload.model_copy(update={"user": tenant_id})
-    estimated_tokens = sum(len(str(message.content).split()) + 1 for message in payload.messages)
-    estimated_cost = _estimate_request_cost(
-        http_request.app.state.pricing,
-        payload.model,
-        estimated_tokens,
-    )
-    if budget_store is not None and not await budget_store.reserve(
-        tenant_id,
-        estimated_tokens,
-        estimated_cost,
+    limiter = cast(RateLimiter | None, state.rate_limiter)
+    if limiter is not None and not await limiter.allow(
+        tenant_id, state.rate_limit_window_seconds, state.rate_limit_requests
     ):
-        raise HTTPException(
-            status_code=402,
-            detail={"error": {"message": "Budget exceeded", "type": "budget_error"}},
-        )
+        raise _error(429, "Rate limit exceeded", "rate_limit_error")
+
+    payload = payload.model_copy(update={"user": tenant_id})
+    reservation = await accountant.reserve(tenant_id, payload)
+    if reservation is None:
+        raise _error(402, "Budget exceeded", "budget_error")
+
     try:
         if payload.stream:
             stream = service.stream(payload)
-            try:
-                first_chunk = await anext(stream)
-            except ProviderError as exc:
-                if budget_store is not None:
-                    await budget_store.reconcile(
-                        tenant_id,
-                        estimated_tokens,
-                        0,
-                        estimated_cost,
-                        0.0,
-                    )
-                preflight_status = exc.status_code or 502
-                raise HTTPException(
-                    status_code=preflight_status,
-                    detail={"error": {"message": str(exc), "type": "provider_error"}},
-                ) from exc
-
-            async def events() -> AsyncIterator[str]:
-                completion_words = 0
-                try:
-                    for chunk in (first_chunk,):
-                        yield f"data: {chunk.model_dump_json()}\n\n"
-                        for choice in chunk.choices:
-                            if choice.delta.content:
-                                completion_words += len(choice.delta.content.split())
-                    async for chunk in stream:
-                        yield f"data: {chunk.model_dump_json()}\n\n"
-                        for choice in chunk.choices:
-                            if choice.delta.content:
-                                completion_words += len(choice.delta.content.split())
-                    if budget_store is not None:
-                        completion_tokens = completion_words
-                        actual_tokens = estimated_tokens + completion_tokens
-                        actual_cost = _estimate_stream_cost(
-                            http_request.app.state.pricing,
-                            payload.model,
-                            estimated_tokens,
-                            completion_tokens,
-                        )
-                        await budget_store.reconcile(
-                            tenant_id,
-                            estimated_tokens,
-                            actual_tokens,
-                            estimated_cost,
-                            actual_cost,
-                        )
-                    yield "data: [DONE]\n\n"
-                except ProviderError as exc:
-                    if budget_store is not None:
-                        await budget_store.reconcile(
-                            tenant_id,
-                            estimated_tokens,
-                            0,
-                            estimated_cost,
-                            0.0,
-                        )
-                    yield (
-                        "data: "
-                        + json.dumps(
-                            {
-                                "error": {
-                                    "message": str(exc),
-                                    "type": "provider_error",
-                                }
-                            }
-                        )
-                        + "\n\n"
-                    )
-
-            return StreamingResponse(events(), media_type="text/event-stream")
-
+            first_chunk = await anext(stream, None)
+            if first_chunk is None:
+                raise ProviderError("router", 502, "Provider returned an empty stream")
+            return StreamingResponse(
+                _events(first_chunk, stream, accountant, reservation),
+                media_type="text/event-stream",
+            )
         response = await service.chat(payload)
-        if budget_store is not None:
-            actual_tokens = response.usage.total_tokens
-            actual_cost = response.cost or 0.0
-            await budget_store.reconcile(
-                tenant_id,
-                estimated_tokens,
-                actual_tokens,
-                estimated_cost,
-                actual_cost,
-            )
-        return response
     except ProviderError as exc:
-        if budget_store is not None and not payload.stream:
-            await budget_store.reconcile(
-                tenant_id,
-                estimated_tokens,
-                0,
-                estimated_cost,
-                0.0,
-            )
-        status_code: int = exc.status_code or 502
-        if status_code == 404:
-            status_code = 404
-        raise HTTPException(
-            status_code=status_code,
-            detail={"error": {"message": str(exc), "type": "provider_error"}},
-        ) from exc
+        await accountant.settle_failure(reservation)
+        raise _error(exc.status_code or 502, str(exc), "provider_error") from exc
+    except BaseException:
+        await accountant.settle_failure(reservation)
+        raise
+    await accountant.settle_response(reservation, response)
+    return response
