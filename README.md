@@ -226,6 +226,32 @@ or a real provider, because none was available for the run. See
 Failure behavior is documented in [FAILURE_MODES.md](docs/FAILURE_MODES.md).
 Milestone status is maintained in [ROADMAP.md](docs/ROADMAP.md).
 
+## Running with CiteRAG and TrustLoop
+
+Together, TokenRelay governs model access, [CiteRAG](https://github.com/ArivudainambiVA/CiteRAG)
+retrieves permitted documents, and [TrustLoop](https://github.com/ArivudainambiVA/TrustLoop)
+governs agent actions:
+
+```text
+TrustLoop --search_documents--> CiteRAG :8001
+    |                              |
+    +---------- LLM calls ---------+--> TokenRelay :8000 --> model server
+```
+
+1. Start TokenRelay on port 8000 and a configured model server. Use
+   `REDIS_URL=memory://` for a single-process demo without Redis.
+2. In CiteRAG, generate and index the sample documents, configure an API token,
+   set `LLM_BASE_URL=http://localhost:8000/v1`, and start the API on port 8001.
+3. In TrustLoop, set `LLM_BASE_URL=http://localhost:8000/v1`,
+   `CITERAG_BASE_URL=http://localhost:8001`, and `CITERAG_API_KEY` to the
+   CiteRAG token. Set `LLM_API_KEY` in both clients if TokenRelay requires a key.
+   Use a model name configured in TokenRelay and installed on the model server.
+4. Run `uv run trustloop run scenarios\documents.yaml`, review and approve the
+   pending step, then run `uv run trustloop replay <run_id>`.
+
+The combined flow was tested with a stub model, not a live LLM. See each project's
+README for setup and authentication; keep tokens in environment variables or `.env`.
+
 ## License
 
 Add and verify the project license before publishing. Confirm third-party package

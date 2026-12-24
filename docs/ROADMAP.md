@@ -61,7 +61,7 @@ Work top to bottom. Tick an item only when its tests pass and `uv run lint-impor
 - [x] Write 2 to 3 real failure modes in `docs/FAILURE_MODES.md`
 - [x] Fill in the README results section
 - [ ] Seed script creates a demo tenant. `docker compose up` works from a clean clone. (Written; not yet run, because Docker was not available.)
-- [ ] CI workflow passes on GitHub. (Written; the same checks pass locally.)
+- [x] CI workflow passes on GitHub.
 
 ## Out of scope for the open-source version
 
